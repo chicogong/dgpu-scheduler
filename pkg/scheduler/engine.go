@@ -2,7 +2,7 @@ package scheduler
 
 import (
 	"fmt"
-	"math/rand"
+	"sort"
 	"sync/atomic"
 	"time"
 
@@ -198,13 +198,21 @@ func hasQuota(q *models.Quota, priority models.Priority, count int) bool {
 	}
 }
 
-// pickIdleGPUs returns count idle GPUs matching the requested model, or nil if
-// not enough are available. Selection is randomized to spread load.
+// pickIdleGPUs selects count idle GPUs matching the requested model.
+//
+// It prefers co-location: when a single node has enough matching idle GPUs the
+// whole request is placed on that node (best-fit -- the smallest qualifying
+// node, which keeps larger free blocks intact and limits fragmentation). Only
+// when no single node can satisfy the request does it span multiple nodes,
+// using as few nodes as possible. It returns nil when not enough matching
+// idle GPUs exist.
 func pickIdleGPUs(all map[string]*models.GPU, model *string, count int) []*models.GPU {
 	if count <= 0 {
 		return nil
 	}
-	avail := make([]*models.GPU, 0, len(all))
+
+	byNode := make(map[string][]*models.GPU)
+	total := 0
 	for _, g := range all {
 		if g.Status != models.GPUStatusIdle {
 			continue
@@ -212,11 +220,54 @@ func pickIdleGPUs(all map[string]*models.GPU, model *string, count int) []*model
 		if model != nil && *model != "" && *model != g.Model {
 			continue
 		}
-		avail = append(avail, g)
+		byNode[g.NodeID] = append(byNode[g.NodeID], g)
+		total++
 	}
-	if len(avail) < count {
+	if total < count {
 		return nil
 	}
-	rand.Shuffle(len(avail), func(i, j int) { avail[i], avail[j] = avail[j], avail[i] })
-	return avail[:count]
+
+	// Best-fit single node: the smallest node that still covers the request.
+	best := ""
+	bestSize := -1
+	for node, gpus := range byNode {
+		if len(gpus) < count {
+			continue
+		}
+		if bestSize == -1 || len(gpus) < bestSize || (len(gpus) == bestSize && node < best) {
+			best, bestSize = node, len(gpus)
+		}
+	}
+	if bestSize != -1 {
+		return sortGPUs(byNode[best])[:count]
+	}
+
+	// No single node fits: span nodes, largest first, to use as few as possible.
+	nodes := make([]string, 0, len(byNode))
+	for node := range byNode {
+		nodes = append(nodes, node)
+	}
+	sort.Slice(nodes, func(i, j int) bool {
+		if a, b := len(byNode[nodes[i]]), len(byNode[nodes[j]]); a != b {
+			return a > b
+		}
+		return nodes[i] < nodes[j]
+	})
+	selected := make([]*models.GPU, 0, count)
+	for _, node := range nodes {
+		for _, g := range sortGPUs(byNode[node]) {
+			if len(selected) == count {
+				return selected
+			}
+			selected = append(selected, g)
+		}
+	}
+	return selected
+}
+
+// sortGPUs returns a copy of gpus ordered deterministically by ID.
+func sortGPUs(gpus []*models.GPU) []*models.GPU {
+	out := append([]*models.GPU(nil), gpus...)
+	sort.Slice(out, func(i, j int) bool { return out[i].ID < out[j].ID })
+	return out
 }

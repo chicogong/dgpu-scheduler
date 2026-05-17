@@ -89,7 +89,7 @@ make docker-build
 **pkg/scheduler/engine.go**: Scheduling engine
 - FIFO + priority queue scheduling algorithm
 - Quota checking logic (`CanScheduleTask`)
-- GPU allocation (simple round-robin or random selection)
+- GPU allocation (co-location-preferred, best-fit single node)
 - Event-driven + periodic (5s) scheduling loop
 
 **pkg/scheduler/state.go**: State manager

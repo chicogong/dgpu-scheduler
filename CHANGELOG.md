@@ -24,6 +24,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - ✨ 真实 GPU 遥测：心跳上报实际 GPU 利用率与显存占用。
 - ✨ 任务取消：`DELETE /api/v1/tasks/{id}` 真正将待调度任务移出队列。
 - ✨ Prometheus 指标：`GET /metrics` 以 Prometheus 文本曝光格式暴露 GPU/任务/队列/Agent/配额等指标（未引入新依赖）。
+- ✨ GPU 亲和性调度：多 GPU 任务优先整体分配到单个节点（best-fit，优先填满较小节点以减少碎片），单节点放不下时才跨节点，且尽量少跨。
 - ✅ 大幅扩充测试：调度器并发竞态测试、REST/gRPC API 测试、HA 复制与故障切换测试、Agent↔Scheduler 端到端集成测试、config、logger 单元测试。
 
 ### Changed
@@ -34,7 +35,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### 规划中
 - Web UI 管理界面
 - 任务优先级动态调整
-- GPU 亲和性调度
 - 跨调度器重连的任务存活（进程重连），以及共享存储脑裂防护
 
 ## [0.1.0] - 2024-12-21
