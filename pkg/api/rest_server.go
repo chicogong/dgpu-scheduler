@@ -1,7 +1,9 @@
 package api
 
 import (
+	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"time"
@@ -12,7 +14,7 @@ import (
 	"go.uber.org/zap"
 )
 
-// RESTServer implements the REST API server
+// RESTServer implements the REST API server.
 type RESTServer struct {
 	state  *scheduler.StateManager
 	engine *scheduler.Engine
@@ -20,7 +22,7 @@ type RESTServer struct {
 	server *http.Server
 }
 
-// NewRESTServer creates a new REST API server
+// NewRESTServer creates a new REST API server.
 func NewRESTServer(
 	state *scheduler.StateManager,
 	engine *scheduler.Engine,
@@ -33,26 +35,23 @@ func NewRESTServer(
 	}
 }
 
-// Start starts the REST API server
+// Start starts the REST API server.
 func (s *RESTServer) Start(address string) error {
 	mux := http.NewServeMux()
 
-	// Task endpoints
 	mux.HandleFunc("/api/v1/tasks", s.handleTasks)
 	mux.HandleFunc("/api/v1/tasks/", s.handleTaskByID)
-
-	// GPU endpoints
 	mux.HandleFunc("/api/v1/gpus", s.handleGPUs)
-
-	// Quota endpoints
 	mux.HandleFunc("/api/v1/quota", s.handleQuota)
-
-	// Health check
 	mux.HandleFunc("/health", s.handleHealth)
 
 	s.server = &http.Server{
-		Addr:    address,
-		Handler: s.corsMiddleware(s.loggingMiddleware(mux)),
+		Addr:              address,
+		Handler:           s.corsMiddleware(s.loggingMiddleware(mux)),
+		ReadHeaderTimeout: 10 * time.Second,
+		ReadTimeout:       30 * time.Second,
+		WriteTimeout:      30 * time.Second,
+		IdleTimeout:       120 * time.Second,
 	}
 
 	s.logger.Info("REST API server starting", zap.String("address", address))
@@ -66,15 +65,16 @@ func (s *RESTServer) Start(address string) error {
 	return nil
 }
 
-// Stop stops the REST API server
-func (s *RESTServer) Stop() error {
-	if s.server != nil {
-		return s.server.Close()
+// Stop gracefully shuts down the REST API server, waiting for in-flight
+// requests to finish until ctx is done.
+func (s *RESTServer) Stop(ctx context.Context) error {
+	if s.server == nil {
+		return nil
 	}
-	return nil
+	return s.server.Shutdown(ctx)
 }
 
-// handleTasks handles task creation and listing
+// handleTasks handles task creation and listing.
 func (s *RESTServer) handleTasks(w http.ResponseWriter, r *http.Request) {
 	switch r.Method {
 	case http.MethodPost:
@@ -82,12 +82,17 @@ func (s *RESTServer) handleTasks(w http.ResponseWriter, r *http.Request) {
 	case http.MethodGet:
 		s.listTasks(w, r)
 	default:
-		http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
+		s.sendError(w, http.StatusMethodNotAllowed, "Method not allowed")
 	}
 }
 
-// createTask creates a new task
+// createTask creates a new task.
 func (s *RESTServer) createTask(w http.ResponseWriter, r *http.Request) {
+	if !s.engine.IsActive() {
+		s.sendError(w, http.StatusServiceUnavailable, "This scheduler is not the active master")
+		return
+	}
+
 	var req struct {
 		Priority string            `json:"priority"`
 		GPUCount int               `json:"gpu_count"`
@@ -101,7 +106,6 @@ func (s *RESTServer) createTask(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Validate request
 	if req.Command == "" {
 		s.sendError(w, http.StatusBadRequest, "Command is required")
 		return
@@ -117,7 +121,6 @@ func (s *RESTServer) createTask(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Create task
 	task := &models.Task{
 		ID:        generateTaskID(),
 		Priority:  priority,
@@ -130,8 +133,6 @@ func (s *RESTServer) createTask(w http.ResponseWriter, r *http.Request) {
 	}
 
 	s.state.AddTask(task)
-
-	// Trigger scheduling
 	s.engine.TriggerSchedule()
 
 	s.logger.Info("Task created",
@@ -146,24 +147,17 @@ func (s *RESTServer) createTask(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
-// listTasks lists all tasks
+// listTasks lists all tasks.
 func (s *RESTServer) listTasks(w http.ResponseWriter, r *http.Request) {
-	state := s.state.GetState()
-
-	tasks := make([]*models.Task, 0, len(state.Tasks))
-	for _, task := range state.Tasks {
-		tasks = append(tasks, task)
-	}
-
+	tasks := s.state.ListTasks()
 	s.sendJSON(w, http.StatusOK, map[string]interface{}{
 		"tasks": tasks,
 		"total": len(tasks),
 	})
 }
 
-// handleTaskByID handles task operations by ID
+// handleTaskByID handles task operations by ID.
 func (s *RESTServer) handleTaskByID(w http.ResponseWriter, r *http.Request) {
-	// Extract task ID from path
 	taskID := r.URL.Path[len("/api/v1/tasks/"):]
 	if taskID == "" {
 		s.sendError(w, http.StatusBadRequest, "Task ID is required")
@@ -176,55 +170,55 @@ func (s *RESTServer) handleTaskByID(w http.ResponseWriter, r *http.Request) {
 	case http.MethodDelete:
 		s.deleteTask(w, r, taskID)
 	default:
-		http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
+		s.sendError(w, http.StatusMethodNotAllowed, "Method not allowed")
 	}
 }
 
-// getTask gets a task by ID
+// getTask gets a task by ID.
 func (s *RESTServer) getTask(w http.ResponseWriter, r *http.Request, taskID string) {
-	task, err := s.state.GetTask(taskID)
-	if err != nil {
+	task, ok := s.state.GetTask(taskID)
+	if !ok {
 		s.sendError(w, http.StatusNotFound, "Task not found")
 		return
 	}
-
 	s.sendJSON(w, http.StatusOK, task)
 }
 
-// deleteTask cancels a task
+// deleteTask cancels a pending task.
 func (s *RESTServer) deleteTask(w http.ResponseWriter, r *http.Request, taskID string) {
-	task, err := s.state.GetTask(taskID)
-	if err != nil {
-		s.sendError(w, http.StatusNotFound, "Task not found")
+	if !s.engine.IsActive() {
+		s.sendError(w, http.StatusServiceUnavailable, "This scheduler is not the active master")
 		return
 	}
 
-	if task.Status == models.TaskStatusRunning {
-		s.sendError(w, http.StatusBadRequest, "Cannot cancel running task")
-		return
+	err := s.state.CancelTask(taskID)
+	switch {
+	case err == nil:
+		s.logger.Info("Task cancelled", zap.String("task_id", taskID))
+		s.sendJSON(w, http.StatusOK, map[string]string{
+			"message": "Task cancelled",
+			"task_id": taskID,
+		})
+	case errors.Is(err, scheduler.ErrTaskNotFound):
+		s.sendError(w, http.StatusNotFound, err.Error())
+	case errors.Is(err, scheduler.ErrTaskNotPending):
+		s.sendError(w, http.StatusConflict, err.Error())
+	default:
+		s.sendError(w, http.StatusInternalServerError, err.Error())
 	}
-
-	// TODO: Actually cancel the task
-	s.sendJSON(w, http.StatusOK, map[string]string{
-		"message": "Task cancelled",
-	})
 }
 
-// handleGPUs handles GPU listing
+// handleGPUs handles GPU listing.
 func (s *RESTServer) handleGPUs(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodGet {
-		http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
+		s.sendError(w, http.StatusMethodNotAllowed, "Method not allowed")
 		return
 	}
 
-	state := s.state.GetState()
-
-	gpus := make([]*models.GPU, 0, len(state.GPUs))
+	gpus := s.state.ListGPUs()
 	var idle, busy, offline int
-
-	for _, gpu := range state.GPUs {
-		gpus = append(gpus, gpu)
-		switch gpu.Status {
+	for i := range gpus {
+		switch gpus[i].Status {
 		case models.GPUStatusIdle:
 			idle++
 		case models.GPUStatusBusy:
@@ -243,7 +237,7 @@ func (s *RESTServer) handleGPUs(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
-// handleQuota handles quota operations
+// handleQuota handles quota operations.
 func (s *RESTServer) handleQuota(w http.ResponseWriter, r *http.Request) {
 	switch r.Method {
 	case http.MethodGet:
@@ -251,31 +245,35 @@ func (s *RESTServer) handleQuota(w http.ResponseWriter, r *http.Request) {
 	case http.MethodPut:
 		s.updateQuota(w, r)
 	default:
-		http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
+		s.sendError(w, http.StatusMethodNotAllowed, "Method not allowed")
 	}
 }
 
-// getQuota gets current quota
+// getQuota gets current quota.
 func (s *RESTServer) getQuota(w http.ResponseWriter, r *http.Request) {
-	state := s.state.GetState()
-
+	quota := s.state.GetQuota()
 	s.sendJSON(w, http.StatusOK, map[string]interface{}{
-		"total_gpus": state.Quota.TotalGPUs,
+		"total_gpus": quota.TotalGPUs,
 		"online": map[string]int{
-			"quota":     state.Quota.OnlineQuota,
-			"used":      state.Quota.OnlineUsed,
-			"available": state.Quota.OnlineQuota - state.Quota.OnlineUsed,
+			"quota":     quota.OnlineQuota,
+			"used":      quota.OnlineUsed,
+			"available": quota.OnlineQuota - quota.OnlineUsed,
 		},
 		"batch": map[string]int{
-			"quota":     state.Quota.BatchQuota,
-			"used":      state.Quota.BatchUsed,
-			"available": state.Quota.BatchQuota - state.Quota.BatchUsed,
+			"quota":     quota.BatchQuota,
+			"used":      quota.BatchUsed,
+			"available": quota.BatchQuota - quota.BatchUsed,
 		},
 	})
 }
 
-// updateQuota updates quota configuration
+// updateQuota updates the quota configuration.
 func (s *RESTServer) updateQuota(w http.ResponseWriter, r *http.Request) {
+	if !s.engine.IsActive() {
+		s.sendError(w, http.StatusServiceUnavailable, "This scheduler is not the active master")
+		return
+	}
+
 	var req struct {
 		OnlinePercent float64 `json:"online_percent"`
 	}
@@ -290,22 +288,23 @@ func (s *RESTServer) updateQuota(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	batchPercent := 1.0 - req.OnlinePercent
-	s.state.SetQuota(req.OnlinePercent, batchPercent)
+	s.state.SetQuota(req.OnlinePercent, 1.0-req.OnlinePercent)
+	s.engine.TriggerSchedule()
 
 	s.sendJSON(w, http.StatusOK, map[string]string{
 		"message": "Quota updated",
 	})
 }
 
-// handleHealth handles health check
+// handleHealth handles health checks.
 func (s *RESTServer) handleHealth(w http.ResponseWriter, r *http.Request) {
-	s.sendJSON(w, http.StatusOK, map[string]string{
+	s.sendJSON(w, http.StatusOK, map[string]interface{}{
 		"status": "healthy",
+		"master": s.engine.IsActive(),
 	})
 }
 
-// loggingMiddleware logs all requests
+// loggingMiddleware logs all requests.
 func (s *RESTServer) loggingMiddleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		start := time.Now()
@@ -318,7 +317,7 @@ func (s *RESTServer) loggingMiddleware(next http.Handler) http.Handler {
 	})
 }
 
-// corsMiddleware adds CORS headers
+// corsMiddleware adds CORS headers.
 func (s *RESTServer) corsMiddleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Access-Control-Allow-Origin", "*")
@@ -329,26 +328,23 @@ func (s *RESTServer) corsMiddleware(next http.Handler) http.Handler {
 			w.WriteHeader(http.StatusOK)
 			return
 		}
-
 		next.ServeHTTP(w, r)
 	})
 }
 
-// sendJSON sends JSON response
+// sendJSON sends a JSON response.
 func (s *RESTServer) sendJSON(w http.ResponseWriter, status int, data interface{}) {
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(status)
 	_ = json.NewEncoder(w).Encode(data)
 }
 
-// sendError sends error response
+// sendError sends an error response.
 func (s *RESTServer) sendError(w http.ResponseWriter, status int, message string) {
-	s.sendJSON(w, status, map[string]string{
-		"error": message,
-	})
+	s.sendJSON(w, status, map[string]string{"error": message})
 }
 
-// generateTaskID generates a unique task ID
+// generateTaskID generates a unique task ID.
 func generateTaskID() string {
 	return fmt.Sprintf("task-%d", time.Now().UnixNano())
 }

@@ -37,14 +37,12 @@ func main() {
 		os.Exit(0)
 	}
 
-	// Load configuration
 	cfg, err := config.LoadSchedulerConfig(*configFile)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "Failed to load config: %v\n", err)
 		os.Exit(1)
 	}
 
-	// Initialize logger
 	log, err := logger.New(logger.Config{
 		Level:  cfg.Logging.Level,
 		Format: cfg.Logging.Format,
@@ -56,71 +54,90 @@ func main() {
 	}
 	defer func() { _ = log.Sync() }()
 
+	isMaster := cfg.Scheduler.Role == "master"
+	hostname, _ := os.Hostname()
+	schedulerID := fmt.Sprintf("%s-%s", cfg.Scheduler.Role, hostname)
+
 	log.Info("Starting DGPU Scheduler",
 		zap.String("version", Version),
 		zap.String("config", *configFile),
 		zap.String("role", cfg.Scheduler.Role),
 	)
 
-	// Initialize state manager
-	stateManager := scheduler.NewStateManager(cfg.Storage.SnapshotDir)
-
-	// Load snapshot if exists
+	// State manager.
+	stateManager := scheduler.NewStateManager(cfg.Storage.SnapshotDir, log)
 	if err := stateManager.LoadSnapshot(); err != nil {
 		log.Warn("Failed to load snapshot, starting with empty state", zap.Error(err))
 	}
-
-	// Set initial quota
 	stateManager.SetQuota(cfg.Quota.OnlinePercent, cfg.Quota.BatchPercent)
+	stateManager.StartPeriodicSnapshot(time.Duration(cfg.Scheduler.SnapshotInterval) * time.Second)
 
-	// Start periodic snapshot
-	snapshotInterval := time.Duration(cfg.Scheduler.SnapshotInterval) * time.Second
-	stateManager.StartPeriodicSnapshot(snapshotInterval)
-
-	// Initialize scheduling engine
+	// Scheduling engine. Only the active master schedules; a standby starts
+	// inactive and is promoted by the failover monitor.
 	engine := scheduler.NewEngine(stateManager, log)
+	engine.SetActive(isMaster)
+	engine.Start(
+		time.Duration(cfg.Scheduler.ScheduleInterval)*time.Second,
+		time.Duration(cfg.Agent.HeartbeatTimeout)*time.Second,
+	)
 
-	// Start scheduling loop
-	scheduleInterval := time.Duration(cfg.Scheduler.ScheduleInterval) * time.Second
-	engine.Start(scheduleInterval)
-
-	// Start gRPC server
-	isMaster := cfg.Scheduler.Role == "master"
-	grpcServer := api.NewGRPCServer(stateManager, engine, log, isMaster)
+	// gRPC server (agents + replication).
+	grpcServer := api.NewGRPCServer(stateManager, engine, log, schedulerID)
 	if err := grpcServer.Start(cfg.Server.GRPCAddress); err != nil {
 		log.Fatal("Failed to start gRPC server", zap.Error(err))
 	}
 
-	// Start REST API server
+	// REST API server.
 	restServer := api.NewRESTServer(stateManager, engine, log)
 	if err := restServer.Start(cfg.Server.HTTPAddress); err != nil {
 		log.Fatal("Failed to start REST API server", zap.Error(err))
 	}
 
+	// Master-standby replication.
+	var (
+		replicator *api.Replicator
+		monitor    *api.FailoverMonitor
+	)
+	if cfg.Replication.Enabled && cfg.Replication.PeerAddress != "" {
+		replInterval := time.Duration(cfg.Replication.HeartbeatInterval) * time.Second
+		replTimeout := time.Duration(cfg.Replication.HeartbeatTimeout) * time.Second
+		if isMaster {
+			replicator = api.NewReplicator(stateManager, cfg.Replication.PeerAddress, replInterval, log)
+			replicator.Start()
+		} else {
+			monitor = api.NewFailoverMonitor(engine, cfg.Replication.PeerAddress, replInterval, replTimeout, schedulerID, log)
+			monitor.Start()
+		}
+	}
+
 	log.Info("DGPU Scheduler started successfully",
 		zap.String("grpc_address", cfg.Server.GRPCAddress),
 		zap.String("http_address", cfg.Server.HTTPAddress),
+		zap.Bool("active_master", engine.IsActive()),
 	)
 
-	// Wait for shutdown signal
+	// Wait for shutdown signal.
 	sigCh := make(chan os.Signal, 1)
 	signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM)
 	<-sigCh
 
 	log.Info("Shutting down DGPU Scheduler...")
 
-	// Graceful shutdown
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 
-	// Stop components
+	if replicator != nil {
+		replicator.Stop()
+	}
+	if monitor != nil {
+		monitor.Stop()
+	}
 	engine.Stop()
 	grpcServer.Stop()
-	_ = restServer.Stop()
+	if err := restServer.Stop(ctx); err != nil {
+		log.Warn("REST server shutdown error", zap.Error(err))
+	}
 	stateManager.Stop()
-
-	// Wait for shutdown
-	<-ctx.Done()
 
 	log.Info("DGPU Scheduler stopped")
 }

@@ -7,12 +7,35 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+- 🐛 修复调度器并发崩溃：`StateManager` 此前返回共享 `*State` 指针，调度循环在不持锁的情况下遍历 GPU/任务 map，与 gRPC/REST 写操作并发会触发 Go `concurrent map iteration and map write` panic。现所有状态访问统一经由 `StateManager.Update`/`Read` 加锁串行化（已加 `-race` 并发测试验证）。
+- 🐛 修复任务重复执行：心跳响应此前每个周期重发全部运行中任务，Agent 会反复为同一任务启动新进程。新增任务 `Dispatched` 标记使调度器对每个任务只下发一次，Agent 侧另有任务 ID 去重兜底。
+- 🐛 修复任务队列无限增长：已调度任务此前永远滞留在优先级队列中并被每轮重复扫描。现任务被调度或取消后立即出队。
+- 🐛 修复 Agent 离线无法检测：`agent.heartbeat_timeout` 配置项此前从未被使用。现定期检查心跳，超时 Agent 标记为离线，其 GPU 释放、运行中任务置为失败。
+- 🐛 修复心跳覆盖 GPU 分配状态：Agent 心跳此前会把调度器标记为 busy 的 GPU 重置为 idle，导致同一 GPU 被重复分配。现 idle/busy/offline 完全由调度器掌管，心跳只更新利用率/显存遥测。
+- 🐛 修复启动配额为零：`SetQuota` 在 Agent 注册前（GPU 总数为 0）调用会得到零配额且不再重算。现配额随 GPU 总数变化自动重算。
+- 🐛 修复配置校验浮点 bug：`online_percent + batch_percent != 1.0` 的精确浮点比较误拒默认配置（`0.7+0.3 != 1.0`），改为容差比较。
+- 🐛 修复快照恢复指针错乱：JSON 反序列化后任务队列与任务表是不同对象，现恢复时重新指向同一规范对象。
+- 🐛 修复任务启动失败被重复上报。
+
+### Added
+- ✨ 高可用：主备状态复制（`ReplicationService.SyncState` 全量快照流式同步）、备节点 Ping 探活与自动提升为主、Agent 指数退避重连与主备故障切换。
+- ✨ Docker 任务执行：真正的 `docker run`（`--gpus` 指定设备、容器内 `CUDA_VISIBLE_DEVICES`、环境变量注入）。
+- ✨ 真实 GPU 遥测：心跳上报实际 GPU 利用率与显存占用。
+- ✨ 任务取消：`DELETE /api/v1/tasks/{id}` 真正将待调度任务移出队列。
+- ✅ 大幅扩充测试：调度器并发竞态测试、REST/gRPC API 测试、Agent、config、logger 单元测试。
+
+### Changed
+- 🔒 REST API 增加读/写/空闲超时，关闭改为优雅关闭（graceful shutdown）。
+- 🔒 写类 REST 接口在非活跃 master 上返回 `503 Service Unavailable`。
+- 🧹 停止跟踪误提交的运行时产物（状态快照、任务日志）。
+
 ### 规划中
-- 高可用功能（主备复制、故障切换）
 - Prometheus 指标集成
 - Web UI 管理界面
 - 任务优先级动态调整
 - GPU 亲和性调度
+- 跨调度器重连的任务存活（进程重连），以及共享存储脑裂防护
 
 ## [0.1.0] - 2024-12-21
 

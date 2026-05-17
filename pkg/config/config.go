@@ -2,6 +2,7 @@ package config
 
 import (
 	"fmt"
+	"math"
 	"os"
 
 	"gopkg.in/yaml.v3"
@@ -144,11 +145,27 @@ func validateSchedulerConfig(cfg *SchedulerConfig) error {
 	if cfg.Scheduler.Role != "master" && cfg.Scheduler.Role != "standby" {
 		return fmt.Errorf("scheduler.role must be 'master' or 'standby'")
 	}
-	if cfg.Quota.OnlinePercent+cfg.Quota.BatchPercent != 1.0 {
+	sum := cfg.Quota.OnlinePercent + cfg.Quota.BatchPercent
+	if math.Abs(sum-1.0) > 1e-9 {
 		return fmt.Errorf("quota percentages must sum to 1.0")
 	}
 	if cfg.Quota.OnlinePercent < 0 || cfg.Quota.OnlinePercent > 1 {
 		return fmt.Errorf("quota.online_percent must be between 0 and 1")
+	}
+	if cfg.Scheduler.ScheduleInterval < 0 {
+		return fmt.Errorf("scheduler.schedule_interval must be non-negative")
+	}
+	if cfg.Scheduler.SnapshotInterval < 0 {
+		return fmt.Errorf("scheduler.snapshot_interval must be non-negative")
+	}
+	if cfg.Replication.HeartbeatInterval < 0 {
+		return fmt.Errorf("replication.heartbeat_interval must be non-negative")
+	}
+	if cfg.Replication.HeartbeatTimeout < 0 {
+		return fmt.Errorf("replication.heartbeat_timeout must be non-negative")
+	}
+	if cfg.Agent.HeartbeatTimeout < 0 {
+		return fmt.Errorf("agent.heartbeat_timeout must be non-negative")
 	}
 	return nil
 }
@@ -166,6 +183,21 @@ func validateAgentConfig(cfg *AgentConfig) error {
 	}
 	if cfg.Executor.ExecutionMethod != "docker" && cfg.Executor.ExecutionMethod != "process" {
 		return fmt.Errorf("executor.execution_method must be 'docker' or 'process'")
+	}
+	if cfg.Agent.HeartbeatInterval < 0 {
+		return fmt.Errorf("agent.heartbeat_interval must be non-negative")
+	}
+	if cfg.GPU.HealthCheckInterval < 0 {
+		return fmt.Errorf("gpu.health_check_interval must be non-negative")
+	}
+	if cfg.Scheduler.ConnectionTimeout < 0 {
+		return fmt.Errorf("scheduler.connection_timeout must be non-negative")
+	}
+	if cfg.Scheduler.RetryInterval < 0 {
+		return fmt.Errorf("scheduler.retry_interval must be non-negative")
+	}
+	if cfg.Scheduler.MaxRetryInterval < 0 {
+		return fmt.Errorf("scheduler.max_retry_interval must be non-negative")
 	}
 	return nil
 }

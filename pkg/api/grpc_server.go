@@ -15,34 +15,37 @@ import (
 	"google.golang.org/grpc"
 )
 
-// GRPCServer implements the gRPC server for scheduler-agent communication
+// GRPCServer implements the gRPC services for agent communication and
+// master-standby replication.
 type GRPCServer struct {
 	proto.UnimplementedSchedulerServiceServer
 	proto.UnimplementedReplicationServiceServer
 
-	state    *scheduler.StateManager
-	engine   *scheduler.Engine
-	logger   *logger.Logger
-	server   *grpc.Server
-	isMaster bool
+	state       *scheduler.StateManager
+	engine      *scheduler.Engine
+	logger      *logger.Logger
+	server      *grpc.Server
+	schedulerID string
 }
 
-// NewGRPCServer creates a new gRPC server
+// NewGRPCServer creates a new gRPC server. Whether this scheduler is the
+// active master is derived from the engine's active state, so a standby that
+// is promoted automatically begins reporting itself as master.
 func NewGRPCServer(
 	state *scheduler.StateManager,
 	engine *scheduler.Engine,
 	log *logger.Logger,
-	isMaster bool,
+	schedulerID string,
 ) *GRPCServer {
 	return &GRPCServer{
-		state:    state,
-		engine:   engine,
-		logger:   log,
-		isMaster: isMaster,
+		state:       state,
+		engine:      engine,
+		logger:      log,
+		schedulerID: schedulerID,
 	}
 }
 
-// Start starts the gRPC server
+// Start starts the gRPC server.
 func (s *GRPCServer) Start(address string) error {
 	lis, err := net.Listen("tcp", address)
 	if err != nil {
@@ -64,48 +67,34 @@ func (s *GRPCServer) Start(address string) error {
 	return nil
 }
 
-// Stop stops the gRPC server
+// Stop gracefully stops the gRPC server.
 func (s *GRPCServer) Stop() {
 	if s.server != nil {
 		s.server.GracefulStop()
 	}
 }
 
-// RegisterAgent handles agent registration
+// RegisterAgent handles agent registration.
 func (s *GRPCServer) RegisterAgent(ctx context.Context, req *proto.RegisterRequest) (*proto.RegisterResponse, error) {
-	s.logger.Info("Agent registering",
-		zap.String("agent_id", req.AgentId),
-		zap.String("address", req.Address),
-		zap.Int("gpu_count", len(req.Gpus)),
-	)
-
-	// Convert proto GPUs to model GPUs
-	gpus := make([]models.GPU, len(req.Gpus))
-	for i, protoGPU := range req.Gpus {
-		gpus[i] = models.GPU{
-			ID:          protoGPU.Id,
+	gpus := make([]*models.GPU, 0, len(req.Gpus))
+	for _, pg := range req.Gpus {
+		gpus = append(gpus, &models.GPU{
+			ID:          pg.Id,
 			NodeID:      req.AgentId,
-			DeviceIndex: int(protoGPU.DeviceIndex),
-			Model:       protoGPU.Model,
-			Memory:      protoGPU.Memory,
+			DeviceIndex: int(pg.DeviceIndex),
+			Model:       pg.Model,
+			Memory:      pg.Memory,
 			Status:      models.GPUStatusIdle,
 			UpdatedAt:   time.Now(),
-		}
+		})
 	}
 
-	// Register agent
-	agent := &models.Agent{
-		ID:            req.AgentId,
-		Address:       req.Address,
-		GPUs:          gpus,
-		LastHeartbeat: time.Now(),
-		Status:        models.AgentStatusOnline,
-	}
+	s.state.RegisterAgent(req.AgentId, req.Address, gpus)
 
-	s.state.RegisterAgent(agent)
-
-	s.logger.Info("Agent registered successfully",
+	s.logger.Info("Agent registered",
 		zap.String("agent_id", req.AgentId),
+		zap.String("address", req.Address),
+		zap.Int("gpu_count", len(gpus)),
 	)
 
 	return &proto.RegisterResponse{
@@ -114,7 +103,9 @@ func (s *GRPCServer) RegisterAgent(ctx context.Context, req *proto.RegisterReque
 	}, nil
 }
 
-// Heartbeat handles bidirectional heartbeat streaming
+// Heartbeat handles bidirectional heartbeat streaming. Each request refreshes
+// the agent's liveness and GPU telemetry; each response carries any newly
+// scheduled tasks for that agent, dispatched exactly once.
 func (s *GRPCServer) Heartbeat(stream proto.SchedulerService_HeartbeatServer) error {
 	var agentID string
 
@@ -125,7 +116,7 @@ func (s *GRPCServer) Heartbeat(stream proto.SchedulerService_HeartbeatServer) er
 			return nil
 		}
 		if err != nil {
-			s.logger.Error("Heartbeat receive error",
+			s.logger.Debug("Heartbeat receive error",
 				zap.String("agent_id", agentID),
 				zap.Error(err),
 			)
@@ -134,64 +125,32 @@ func (s *GRPCServer) Heartbeat(stream proto.SchedulerService_HeartbeatServer) er
 
 		agentID = req.AgentId
 
-		// Update agent heartbeat
 		if err := s.state.UpdateAgentHeartbeat(agentID); err != nil {
-			s.logger.Warn("Failed to update agent heartbeat",
-				zap.String("agent_id", agentID),
-				zap.Error(err),
-			)
+			s.logger.Warn("Heartbeat from unknown agent", zap.String("agent_id", agentID))
 		}
 
-		// Update GPU status
-		for _, gpuStatus := range req.GpuStatus {
-			status := models.GPUStatusIdle
-			if gpuStatus.Status == "busy" {
-				status = models.GPUStatusBusy
-			} else if gpuStatus.Status == "offline" {
-				status = models.GPUStatusOffline
+		// GPU telemetry is informational only; it never changes a GPU's
+		// scheduler-owned allocation status.
+		if len(req.GpuStatus) > 0 {
+			telemetry := make([]scheduler.GPUTelemetry, 0, len(req.GpuStatus))
+			for _, g := range req.GpuStatus {
+				telemetry = append(telemetry, scheduler.GPUTelemetry{
+					ID:          g.Id,
+					Utilization: g.Utilization,
+					MemoryUsed:  g.MemoryUsed,
+				})
 			}
-
-			if err := s.state.UpdateGPUStatus(gpuStatus.Id, status); err != nil {
-				s.logger.Debug("Failed to update GPU status",
-					zap.String("gpu_id", gpuStatus.Id),
-					zap.Error(err),
-				)
-			}
+			s.state.UpdateGPUTelemetry(telemetry)
 		}
 
-		// Get tasks assigned to this agent
-		state := s.state.GetState()
-		agentTasks := []*proto.Task{}
+		// Dispatch tasks scheduled for this agent that have not been sent yet.
+		tasks := s.state.TakeDispatchableTasks(agentID)
 
-		for _, task := range state.Tasks {
-			// Only send running tasks that are assigned to this agent
-			if task.Status == models.TaskStatusRunning && len(task.AssignedGPUs) > 0 {
-				// Check if any of the assigned GPUs belong to this agent
-				for _, gpuID := range task.AssignedGPUs {
-					if gpu, exists := state.GPUs[gpuID]; exists && gpu.NodeID == agentID {
-						// Convert to proto task
-						protoTask := &proto.Task{
-							Id:           task.ID,
-							Priority:     string(task.Priority),
-							GpuCount:     int32(task.GPUCount),
-							Command:      task.Command,
-							Env:          task.Env,
-							AssignedGpus: task.AssignedGPUs,
-						}
-						agentTasks = append(agentTasks, protoTask)
-						break // Only add the task once
-					}
-				}
-			}
-		}
-
-		// Send response
 		resp := &proto.HeartbeatResponse{
-			IsMaster:  s.isMaster,
-			Tasks:     agentTasks,
+			IsMaster:  s.engine.IsActive(),
+			Tasks:     toProtoTasks(tasks),
 			Timestamp: time.Now().Unix(),
 		}
-
 		if err := stream.Send(resp); err != nil {
 			s.logger.Error("Heartbeat send error",
 				zap.String("agent_id", agentID),
@@ -199,17 +158,24 @@ func (s *GRPCServer) Heartbeat(stream proto.SchedulerService_HeartbeatServer) er
 			)
 			return err
 		}
+
+		// Only mark tasks dispatched once the response was sent successfully.
+		if len(tasks) > 0 {
+			ids := make([]string, len(tasks))
+			for i := range tasks {
+				ids[i] = tasks[i].ID
+			}
+			s.state.MarkDispatched(ids)
+			s.logger.Info("Dispatched tasks to agent",
+				zap.String("agent_id", agentID),
+				zap.Strings("task_ids", ids),
+			)
+		}
 	}
 }
 
-// TaskFinished handles task completion notification
+// TaskFinished handles task completion notifications from agents.
 func (s *GRPCServer) TaskFinished(ctx context.Context, req *proto.TaskFinishedRequest) (*proto.TaskFinishedResponse, error) {
-	s.logger.Info("Task finished",
-		zap.String("task_id", req.TaskId),
-		zap.String("status", req.Status),
-	)
-
-	// Determine task status
 	var status models.TaskStatus
 	switch req.Status {
 	case "success":
@@ -223,13 +189,16 @@ func (s *GRPCServer) TaskFinished(ctx context.Context, req *proto.TaskFinishedRe
 		}, nil
 	}
 
-	// Error message
 	var errorMsg *string
 	if req.Error != "" {
 		errorMsg = &req.Error
 	}
 
-	// Release task resources
+	s.logger.Info("Task finished",
+		zap.String("task_id", req.TaskId),
+		zap.String("status", req.Status),
+	)
+
 	if err := s.engine.ReleaseTask(req.TaskId, status, errorMsg); err != nil {
 		s.logger.Error("Failed to release task",
 			zap.String("task_id", req.TaskId),
@@ -247,18 +216,64 @@ func (s *GRPCServer) TaskFinished(ctx context.Context, req *proto.TaskFinishedRe
 	}, nil
 }
 
-// SyncState handles master-standby state synchronization
+// SyncState receives full-state snapshots from the active master and applies
+// them. The standby scheduler serves this RPC; the master pushes through a
+// Replicator client.
 func (s *GRPCServer) SyncState(stream proto.ReplicationService_SyncStateServer) error {
-	// TODO: Implement state synchronization for HA
-	s.logger.Warn("SyncState not implemented yet")
-	return fmt.Errorf("not implemented")
+	for {
+		update, err := stream.Recv()
+		if err == io.EOF {
+			return nil
+		}
+		if err != nil {
+			s.logger.Debug("Replication stream closed", zap.Error(err))
+			return err
+		}
+
+		ack := &proto.SyncAck{Version: update.Version, Success: true}
+		if err := s.state.ApplyReplicatedState(update.Data); err != nil {
+			s.logger.Error("Failed to apply replicated state",
+				zap.Int64("version", update.Version),
+				zap.Error(err),
+			)
+			ack.Success = false
+		} else {
+			s.logger.Debug("Applied replicated state", zap.Int64("version", update.Version))
+		}
+
+		if err := stream.Send(ack); err != nil {
+			return err
+		}
+	}
 }
 
-// Ping handles master-standby heartbeat
+// Ping answers master-standby liveness checks.
 func (s *GRPCServer) Ping(ctx context.Context, req *proto.PingRequest) (*proto.PingResponse, error) {
 	return &proto.PingResponse{
-		ResponderId: "scheduler", // TODO: Use actual scheduler ID
-		IsMaster:    s.isMaster,
+		ResponderId: s.schedulerID,
+		IsMaster:    s.engine.IsActive(),
 		Timestamp:   time.Now().Unix(),
 	}, nil
+}
+
+// toProtoTasks converts model tasks to their protobuf representation.
+func toProtoTasks(tasks []models.Task) []*proto.Task {
+	out := make([]*proto.Task, 0, len(tasks))
+	for i := range tasks {
+		t := &tasks[i]
+		model := ""
+		if t.GPUModel != nil {
+			model = *t.GPUModel
+		}
+		out = append(out, &proto.Task{
+			Id:           t.ID,
+			Priority:     string(t.Priority),
+			GpuCount:     int32(t.GPUCount),
+			GpuModel:     model,
+			Command:      t.Command,
+			Env:          t.Env,
+			AssignedGpus: t.AssignedGPUs,
+		})
+	}
+	return out
 }

@@ -2,7 +2,9 @@ package agent
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"sync"
 	"time"
 
 	"github.com/chicogong/dgpu-scheduler/api/proto"
@@ -13,34 +15,146 @@ import (
 	"google.golang.org/grpc/credentials/insecure"
 )
 
-// Client is the gRPC client for agent-scheduler communication
+// errMasterUnavailable signals that the connected scheduler reported it is not
+// the active master, so the client should fail over to the other address.
+var errMasterUnavailable = errors.New("connected scheduler is not the active master")
+
+// Client is the gRPC client for agent-scheduler communication.
 type Client struct {
-	agentID         string
-	masterAddr      string
-	standbyAddr     string
-	currentAddr     string
+	agentID     string
+	masterAddr  string
+	standbyAddr string
+	currentAddr string
+
+	// connection timing (seconds, from config)
+	retryInterval     time.Duration
+	maxRetryInterval  time.Duration
+	connectionTimeout time.Duration
+	heartbeatInterval time.Duration
+
 	conn            *grpc.ClientConn
 	client          proto.SchedulerServiceClient
 	logger          *logger.Logger
 	heartbeatStream proto.SchedulerService_HeartbeatClient
-	executor        *TaskExecutor
-	stopCh          chan struct{}
+
+	// seenTasks tracks every task ID the agent has ever been asked to run so
+	// that a task included in multiple heartbeat responses is executed once.
+	seenTasks sync.Map // task_id -> struct{}
 }
 
-// NewClient creates a new gRPC client
-func NewClient(agentID, masterAddr, standbyAddr string, log *logger.Logger) *Client {
+// NewClient creates a new gRPC client. Timing values are in seconds and a
+// non-positive value falls back to a sane default.
+func NewClient(agentID, masterAddr, standbyAddr string, retryInterval, maxRetryInterval, connectionTimeout, heartbeatInterval int, log *logger.Logger) *Client {
 	return &Client{
-		agentID:     agentID,
-		masterAddr:  masterAddr,
-		standbyAddr: standbyAddr,
-		currentAddr: masterAddr, // Start with master
-		logger:      log,
-		stopCh:      make(chan struct{}),
+		agentID:           agentID,
+		masterAddr:        masterAddr,
+		standbyAddr:       standbyAddr,
+		currentAddr:       masterAddr, // start with master
+		retryInterval:     secondsOrDefault(retryInterval, 1),
+		maxRetryInterval:  secondsOrDefault(maxRetryInterval, 30),
+		connectionTimeout: secondsOrDefault(connectionTimeout, 5),
+		heartbeatInterval: secondsOrDefault(heartbeatInterval, 5),
+		logger:            log,
 	}
 }
 
-// Connect connects to the scheduler
-func (c *Client) Connect(ctx context.Context) error {
+// secondsOrDefault converts a seconds count to a Duration, using def when n<=0.
+func secondsOrDefault(n, def int) time.Duration {
+	if n <= 0 {
+		n = def
+	}
+	return time.Duration(n) * time.Second
+}
+
+// nextBackoff doubles the current backoff, capped at max. It is a pure helper
+// so the progression can be unit-tested.
+func nextBackoff(current, max time.Duration) time.Duration {
+	next := current * 2
+	if next > max || next <= 0 {
+		return max
+	}
+	return next
+}
+
+// otherAddr returns the scheduler address to fail over to. When no standby is
+// configured it returns the master so the client keeps retrying it.
+func (c *Client) otherAddr(current string) string {
+	if c.standbyAddr == "" {
+		return c.masterAddr
+	}
+	if current == c.masterAddr {
+		return c.standbyAddr
+	}
+	return c.masterAddr
+}
+
+// Run owns the full client lifecycle: connect, register and run the heartbeat
+// loop. On any failure it closes the connection, backs off with exponential
+// growth, alternates the scheduler address and retries until ctx is cancelled.
+func (c *Client) Run(ctx context.Context, gpus []models.GPU, detector *GPUDetector, executor *TaskExecutor) {
+	backoff := c.retryInterval
+
+	for {
+		if ctx.Err() != nil {
+			return
+		}
+
+		err := c.runOnce(ctx, gpus, detector, executor)
+		if ctx.Err() != nil {
+			return
+		}
+
+		// A nil error here means the session ended for a non-error reason
+		// (e.g. ctx cancelled), already handled above. Any error triggers
+		// a backoff + failover retry.
+		if errors.Is(err, errMasterUnavailable) {
+			c.logger.Warn("Scheduler is not the active master, failing over",
+				zap.String("address", c.currentAddr),
+			)
+		} else if err != nil {
+			c.logger.Error("Scheduler session ended, will reconnect",
+				zap.String("address", c.currentAddr),
+				zap.Error(err),
+			)
+		}
+
+		// Switch to the other scheduler address before retrying.
+		c.currentAddr = c.otherAddr(c.currentAddr)
+
+		c.logger.Info("Reconnecting after backoff",
+			zap.String("next_address", c.currentAddr),
+			zap.Duration("backoff", backoff),
+		)
+
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(backoff):
+		}
+
+		backoff = nextBackoff(backoff, c.maxRetryInterval)
+	}
+}
+
+// runOnce performs a single connect+register+heartbeat session. It returns when
+// the session ends; the returned error (if any) describes why. The backoff is
+// reset to retryInterval once connect+register succeed.
+func (c *Client) runOnce(ctx context.Context, gpus []models.GPU, detector *GPUDetector, executor *TaskExecutor) error {
+	if err := c.connect(); err != nil {
+		return err
+	}
+	defer c.closeConn()
+
+	if err := c.register(ctx, gpus); err != nil {
+		return err
+	}
+
+	// Connected and registered successfully: callers reset their backoff.
+	return c.runHeartbeat(ctx, gpus, detector, executor)
+}
+
+// connect establishes the gRPC connection to c.currentAddr.
+func (c *Client) connect() error {
 	c.logger.Info("Connecting to scheduler", zap.String("address", c.currentAddr))
 
 	conn, err := grpc.NewClient(
@@ -58,9 +172,9 @@ func (c *Client) Connect(ctx context.Context) error {
 	return nil
 }
 
-// Register registers the agent with the scheduler
-func (c *Client) Register(ctx context.Context, gpus []models.GPU) error {
-	// Convert model GPUs to proto GPUs
+// register registers the agent with the scheduler. A connectionTimeout is
+// applied so a dead/unresponsive scheduler is detected as a connection failure.
+func (c *Client) register(ctx context.Context, gpus []models.GPU) error {
 	protoGPUs := make([]*proto.GPU, len(gpus))
 	for i, gpu := range gpus {
 		protoGPUs[i] = &proto.GPU{
@@ -77,11 +191,13 @@ func (c *Client) Register(ctx context.Context, gpus []models.GPU) error {
 		Gpus:    protoGPUs,
 	}
 
-	resp, err := c.client.RegisterAgent(ctx, req)
+	regCtx, cancel := context.WithTimeout(ctx, c.connectionTimeout)
+	defer cancel()
+
+	resp, err := c.client.RegisterAgent(regCtx, req)
 	if err != nil {
 		return fmt.Errorf("failed to register: %w", err)
 	}
-
 	if !resp.Success {
 		return fmt.Errorf("registration failed: %s", resp.Message)
 	}
@@ -90,59 +206,102 @@ func (c *Client) Register(ctx context.Context, gpus []models.GPU) error {
 		zap.String("agent_id", c.agentID),
 		zap.String("message", resp.Message),
 	)
-
 	return nil
 }
 
-// StartHeartbeat starts the heartbeat loop
-func (c *Client) StartHeartbeat(ctx context.Context, interval time.Duration, gpus []models.GPU, executor *TaskExecutor) error {
-	stream, err := c.client.Heartbeat(ctx)
+// runHeartbeat opens the bidirectional heartbeat stream and runs the sender and
+// receiver until either fails or ctx is cancelled. It returns the first error.
+func (c *Client) runHeartbeat(ctx context.Context, gpus []models.GPU, detector *GPUDetector, executor *TaskExecutor) error {
+	// Scope the stream to this session so a failure cancels both goroutines.
+	streamCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+
+	stream, err := c.client.Heartbeat(streamCtx)
 	if err != nil {
 		return fmt.Errorf("failed to start heartbeat: %w", err)
 	}
-
 	c.heartbeatStream = stream
-	c.executor = executor
 
-	// Start heartbeat sender
-	go c.heartbeatSender(ctx, interval, gpus)
+	errCh := make(chan error, 2)
+	var wg sync.WaitGroup
+	wg.Add(2)
 
-	// Start heartbeat receiver
-	go c.heartbeatReceiver(ctx)
+	go func() {
+		defer wg.Done()
+		errCh <- c.heartbeatSender(streamCtx, gpus, detector)
+	}()
+	go func() {
+		defer wg.Done()
+		errCh <- c.heartbeatReceiver(streamCtx, executor)
+	}()
 
-	return nil
+	// Wait for the first goroutine to exit, then tear the session down.
+	sessionErr := <-errCh
+	cancel()
+	_ = stream.CloseSend()
+	wg.Wait()
+
+	if sessionErr == nil {
+		// Surface the second goroutine's error if the first exited cleanly.
+		select {
+		case e := <-errCh:
+			sessionErr = e
+		default:
+		}
+	}
+
+	if ctx.Err() != nil {
+		return nil
+	}
+	return sessionErr
 }
 
-// heartbeatSender sends periodic heartbeats
-func (c *Client) heartbeatSender(ctx context.Context, interval time.Duration, gpus []models.GPU) {
-	ticker := time.NewTicker(interval)
+// heartbeatSender sends periodic heartbeats. It returns on send failure or when
+// ctx is cancelled.
+func (c *Client) heartbeatSender(ctx context.Context, gpus []models.GPU, detector *GPUDetector) error {
+	ticker := time.NewTicker(c.heartbeatInterval)
 	defer ticker.Stop()
 
 	for {
 		select {
-		case <-ticker.C:
-			if err := c.sendHeartbeat(gpus); err != nil {
-				c.logger.Error("Failed to send heartbeat", zap.Error(err))
-				// TODO: Implement reconnection logic
-			}
-		case <-c.stopCh:
-			return
 		case <-ctx.Done():
-			return
+			return nil
+		case <-ticker.C:
+			if err := c.sendHeartbeat(gpus, detector); err != nil {
+				return err
+			}
 		}
 	}
 }
 
-// sendHeartbeat sends a single heartbeat
-func (c *Client) sendHeartbeat(gpus []models.GPU) error {
-	// Get GPU status
+// sendHeartbeat sends a single heartbeat populated with real GPU utilization
+// and memory usage. If GPU status cannot be read the heartbeat is still sent
+// with zero values so liveness reporting is never broken.
+func (c *Client) sendHeartbeat(gpus []models.GPU, detector *GPUDetector) error {
+	utilByID := make(map[string]float32)
+	memByID := make(map[string]int64)
+
+	if detector != nil {
+		statuses, err := detector.GetGPUStatus(gpus)
+		if err != nil {
+			c.logger.Debug("Failed to read GPU status, sending zero utilization",
+				zap.Error(err),
+			)
+		} else {
+			for _, s := range statuses {
+				utilByID[s.ID] = s.Utilization
+				memByID[s.ID] = s.MemoryUsed
+			}
+		}
+	}
+
 	gpuStatuses := make([]*proto.GPUStatus, len(gpus))
 	for i, gpu := range gpus {
 		gpuStatuses[i] = &proto.GPUStatus{
 			Id:          gpu.ID,
 			Status:      string(gpu.Status),
-			Utilization: 0, // TODO: Get actual utilization
-			MemoryUsed:  0, // TODO: Get actual memory usage
+			Utilization: utilByID[gpu.ID],
+			MemoryUsed:  memByID[gpu.ID],
 		}
 	}
 
@@ -160,83 +319,94 @@ func (c *Client) sendHeartbeat(gpus []models.GPU) error {
 	return nil
 }
 
-// heartbeatReceiver receives heartbeat responses
-func (c *Client) heartbeatReceiver(ctx context.Context) {
+// shouldRunTask reports whether a task ID has not been seen before, recording
+// it as seen. Repeated task IDs (the scheduler may resend running tasks) yield
+// false so each task is executed at most once.
+func (c *Client) shouldRunTask(taskID string) bool {
+	_, loaded := c.seenTasks.LoadOrStore(taskID, struct{}{})
+	return !loaded
+}
+
+// heartbeatReceiver receives heartbeat responses and dispatches new tasks. It
+// returns on receive failure, on master loss, or when ctx is cancelled.
+//
+// Per the single-report contract it never calls ReportTaskFinished: the
+// executor reports every outcome (including start failures) exactly once via
+// its results channel.
+func (c *Client) heartbeatReceiver(ctx context.Context, executor *TaskExecutor) error {
 	for {
-		select {
-		case <-c.stopCh:
-			return
-		case <-ctx.Done():
-			return
-		default:
-			resp, err := c.heartbeatStream.Recv()
-			if err != nil {
-				c.logger.Error("Failed to receive heartbeat response", zap.Error(err))
-				// TODO: Implement reconnection logic
-				time.Sleep(time.Second)
+		if ctx.Err() != nil {
+			return nil
+		}
+
+		resp, err := c.heartbeatStream.Recv()
+		if err != nil {
+			return fmt.Errorf("failed to receive heartbeat response: %w", err)
+		}
+
+		c.logger.Debug("Heartbeat response received",
+			zap.Bool("is_master", resp.IsMaster),
+			zap.Int("task_count", len(resp.Tasks)),
+		)
+
+		// The connected scheduler is not the active master: trigger failover.
+		if !resp.IsMaster {
+			return errMasterUnavailable
+		}
+
+		if len(resp.Tasks) == 0 {
+			continue
+		}
+
+		c.logger.Info("Received tasks from scheduler",
+			zap.Int("task_count", len(resp.Tasks)),
+		)
+
+		for _, protoTask := range resp.Tasks {
+			// Dedup: skip any task ID already seen in a prior heartbeat.
+			if !c.shouldRunTask(protoTask.Id) {
+				c.logger.Debug("Skipping already-seen task",
+					zap.String("task_id", protoTask.Id),
+				)
 				continue
 			}
 
-			c.logger.Debug("Heartbeat response received",
-				zap.Bool("is_master", resp.IsMaster),
-				zap.Int("task_count", len(resp.Tasks)),
+			task := &models.Task{
+				ID:       protoTask.Id,
+				Priority: models.Priority(protoTask.Priority),
+				GPUCount: int(protoTask.GpuCount),
+				Command:  protoTask.Command,
+				Env:      protoTask.Env,
+				Status:   models.TaskStatusRunning,
+			}
+			gpuIDs := protoTask.AssignedGpus
+
+			c.logger.Info("Executing task",
+				zap.String("task_id", task.ID),
+				zap.String("command", task.Command),
+				zap.Strings("gpu_ids", gpuIDs),
 			)
 
-			// Handle master failover
-			if !resp.IsMaster && c.currentAddr == c.masterAddr {
-				c.logger.Warn("Master is down, switching to standby")
-				// TODO: Implement failover to standby
-			}
-
-			// Handle new tasks
-			if len(resp.Tasks) > 0 {
-				c.logger.Info("Received tasks from scheduler",
-					zap.Int("task_count", len(resp.Tasks)),
+			// ExecuteTask reports the outcome (success or start failure) via
+			// the executor results channel; its return value is advisory.
+			if err := executor.ExecuteTask(ctx, task, gpuIDs); err != nil {
+				c.logger.Error("Failed to start task",
+					zap.String("task_id", task.ID),
+					zap.Error(err),
 				)
-
-				// Execute each task
-				for _, protoTask := range resp.Tasks {
-					// Convert proto task to models.Task
-					task := &models.Task{
-						ID:       protoTask.Id,
-						Priority: models.Priority(protoTask.Priority),
-						GPUCount: int(protoTask.GpuCount),
-						Command:  protoTask.Command,
-						Env:      protoTask.Env,
-						Status:   models.TaskStatusRunning,
-					}
-
-					// Extract GPU IDs
-					gpuIDs := protoTask.AssignedGpus
-
-					c.logger.Info("Executing task",
-						zap.String("task_id", task.ID),
-						zap.String("command", task.Command),
-						zap.Strings("gpu_ids", gpuIDs),
-					)
-
-					// Execute task
-					if err := c.executor.ExecuteTask(ctx, task, gpuIDs); err != nil {
-						c.logger.Error("Failed to execute task",
-							zap.String("task_id", task.ID),
-							zap.Error(err),
-						)
-						// Report failure to scheduler
-						if err := c.ReportTaskFinished(ctx, task.ID, "failed", err.Error()); err != nil {
-							c.logger.Error("Failed to report task failure",
-								zap.String("task_id", task.ID),
-								zap.Error(err),
-							)
-						}
-					}
-				}
 			}
 		}
 	}
 }
 
-// ReportTaskFinished reports task completion to scheduler
+// ReportTaskFinished reports task completion to the scheduler. It is the only
+// place that sends a TaskFinished RPC and is called solely by the result
+// monitor goroutine.
 func (c *Client) ReportTaskFinished(ctx context.Context, taskID, status, errorMsg string) error {
+	if c.client == nil {
+		return fmt.Errorf("not connected to scheduler")
+	}
+
 	req := &proto.TaskFinishedRequest{
 		TaskId:    taskID,
 		Status:    status,
@@ -248,7 +418,6 @@ func (c *Client) ReportTaskFinished(ctx context.Context, taskID, status, errorMs
 	if err != nil {
 		return fmt.Errorf("failed to report task finished: %w", err)
 	}
-
 	if !resp.Success {
 		return fmt.Errorf("report failed: %s", resp.Message)
 	}
@@ -257,17 +426,13 @@ func (c *Client) ReportTaskFinished(ctx context.Context, taskID, status, errorMs
 		zap.String("task_id", taskID),
 		zap.String("status", status),
 	)
-
 	return nil
 }
 
-// Stop stops the client
-func (c *Client) Stop() {
-	close(c.stopCh)
-	if c.heartbeatStream != nil {
-		_ = c.heartbeatStream.CloseSend()
-	}
+// closeConn closes the current gRPC connection if one is open.
+func (c *Client) closeConn() {
 	if c.conn != nil {
 		_ = c.conn.Close()
+		c.conn = nil
 	}
 }
