@@ -44,6 +44,7 @@ func (s *RESTServer) Start(address string) error {
 	mux.HandleFunc("/api/v1/gpus", s.handleGPUs)
 	mux.HandleFunc("/api/v1/quota", s.handleQuota)
 	mux.HandleFunc("/health", s.handleHealth)
+	mux.HandleFunc("/metrics", s.handleMetrics)
 
 	s.server = &http.Server{
 		Addr:              address,

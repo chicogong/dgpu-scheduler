@@ -206,6 +206,8 @@ GET    /api/v1/tasks          # List tasks (with filters)
 GET    /api/v1/gpus           # Query GPU resources
 GET    /api/v1/quota          # Query quota status
 PUT    /api/v1/quota          # Update quota ratio (admin)
+GET    /health                # Health check
+GET    /metrics               # Prometheus metrics (text exposition)
 ```
 
 ### gRPC API (default port 9090)
