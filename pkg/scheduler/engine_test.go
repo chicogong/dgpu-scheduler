@@ -436,7 +436,7 @@ func TestConcurrentAccess(t *testing.T) {
 			sm.RegisterAgent(node, node+":9090", []*models.GPU{
 				{ID: fmt.Sprintf("%s-gpu-0", node), Model: "V100", Memory: 16000},
 			})
-			sm.UpdateAgentHeartbeat(node)
+			_ = sm.UpdateAgentHeartbeat(node)
 		}
 	}()
 	wg.Add(1)
