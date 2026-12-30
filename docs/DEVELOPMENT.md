@@ -22,8 +22,8 @@ This document provides guidelines for developers working on DGPU Scheduler.
 
 3. **Go Protobuf Plugins**
    ```bash
-   go install google.golang.org/protobuf/cmd/protoc-gen-go@latest
-   go install google.golang.org/grpc/cmd/protoc-gen-go-grpc@latest
+   go install google.golang.org/protobuf/cmd/protoc-gen-go@v1.36.11
+   go install google.golang.org/grpc/cmd/protoc-gen-go-grpc@v1.6.1
    ```
 
 4. **golangci-lint** (optional, for linting)

@@ -18,8 +18,8 @@ RUN wget -O go.tar.gz https://golang.org/dl/go1.24.0.linux-${TARGETARCH:-amd64}.
 ENV PATH="/usr/local/go/bin:${PATH}"
 
 # 安装 Go protobuf 插件
-RUN go install google.golang.org/protobuf/cmd/protoc-gen-go@latest && \
-    go install google.golang.org/grpc/cmd/protoc-gen-go-grpc@latest
+RUN go install google.golang.org/protobuf/cmd/protoc-gen-go@v1.36.11 && \
+    go install google.golang.org/grpc/cmd/protoc-gen-go-grpc@v1.6.1
 
 # 更新 PATH 以包含 Go 二进制目录
 ENV PATH="/root/go/bin:/go/bin:${PATH}"
